@@ -59,15 +59,16 @@ const CONFIG = {
   sellRefund: 0.7,
   waveHpGrowth: 0.16,       // 每波所有怪 HP +16%
   endlessHpGrowth: 1.18,    // 無盡模式每波再乘這個
+  /* 塔數值：陣列依合成等級 Lv1/Lv2/Lv3；升級靠「兩座同型同級合成」 */
   towers: {
-    lion:   { name: "劍獅",   cost: 50, dmg: 9,  rate: 2.2, range: 105,
-              upCost: [40, 65], upDmg: 1.6, upRange: 12,
-              desc: "單體快攻" },
-    cannon: { name: "安平大砲", cost: 90, dmg: 24, rate: 0.75, range: 135, aoe: 52,
-              upCost: [70, 110], upDmg: 1.7, upRange: 14,
-              desc: "範圍砲擊" },
-    salt:   { name: "鹽山",   cost: 60, slow: [0.45, 0.60, 0.72], rate: 0, range: 95,
-              upCost: [45, 75], upRange: 16,
+    lion:   { name: "劍獅",   cost: 50, dmg: [10, 14, 19], rate: [2.2, 3.2, 4.5],
+              range: [85, 100, 115],
+              desc: "單體快攻，合成變螺旋刃" },
+    cannon: { name: "安平大砲", cost: 90, dmg: [24, 40, 64], rate: [0.75, 0.78, 0.82],
+              range: [135, 150, 165], aoe: [52, 68, 85],
+              desc: "範圍砲擊，合成強化爆風" },
+    salt:   { name: "鹽山",   cost: 60, slow: [0.35, 0.45, 0.55], rate: [0, 0, 0],
+              range: [95, 110, 125],
               desc: "範圍減速" },
   },
   enemies: {
@@ -76,28 +77,35 @@ const CONFIG = {
     red:   { hp: 100, speed: 38, reward: 12, score: 25,  dmg: 2, r: 16 },
     boss:  { hp: 720, speed: 26, reward: 70, score: 150, dmg: 4, r: 26 },
   },
+  ability: {
+    blueDashCd: 3.2,        // 藍史萊姆閃電衝刺冷卻（秒）
+    blueDashDur: 0.7,       // 衝刺持續（秒）
+    blueDashMul: 3.2,       // 衝刺速度倍率
+    redAuraRange: 70,       // 紅史萊姆坦克靈氣半徑
+    redAuraDmgTaken: 1 / 1.2, // 靈氣內受傷倍率（等效 +20% 血量）
+  },
 };
 
 /* 波次表：每組 [類型, 數量, 間隔秒] */
 const WAVES = [
-  [["green", 8, 0.9]],
-  [["green", 12, 0.7]],
-  [["green", 8, 0.7], ["blue", 5, 0.8]],
-  [["blue", 10, 0.6], ["green", 6, 0.7]],
-  [["boss", 1, 1], ["green", 8, 0.6]],
-  [["green", 12, 0.5], ["blue", 8, 0.6]],
-  [["red", 8, 1.0]],
-  [["blue", 12, 0.45], ["red", 8, 0.9]],
-  [["green", 14, 0.4], ["blue", 10, 0.5], ["red", 10, 0.8]],
-  [["boss", 2, 3.0], ["red", 8, 0.8], ["blue", 10, 0.45]],
+  [["green", 10, 0.6]],
+  [["green", 16, 0.45]],
+  [["green", 12, 0.45], ["blue", 7, 0.5]],
+  [["blue", 14, 0.38], ["green", 8, 0.45]],
+  [["boss", 1, 1], ["green", 12, 0.4]],
+  [["green", 16, 0.33], ["blue", 12, 0.38]],
+  [["red", 12, 0.6]],
+  [["blue", 16, 0.3], ["red", 9, 0.55]],
+  [["green", 18, 0.28], ["blue", 14, 0.32], ["red", 12, 0.5]],
+  [["boss", 2, 2.5], ["red", 10, 0.5], ["blue", 14, 0.3]],
 ];
 function endlessWave(n) { // n = 11, 12, ...
   const k = n - 10;
   return [
-    ["green", 10 + k * 2, 0.4],
-    ["blue", 8 + k, 0.45],
-    ["red", 6 + k, 0.7],
-    ["boss", Math.ceil(k / 2), 4],
+    ["green", 14 + k * 2, 0.3],
+    ["blue", 10 + k, 0.32],
+    ["red", 8 + k, 0.5],
+    ["boss", Math.ceil(k / 2), 3],
   ];
 }
 
@@ -386,7 +394,7 @@ function resetGame() {
   G.enemies = []; G.towers = []; G.bullets = []; G.fx = []; G.texts = [];
   G.spawnQueue = []; G.waveActive = false;
   G.prepTimer = CONFIG.wavePrepTime;
-  G.selType = null; G.selTower = null; G.hintShown = false;
+  G.selType = null; G.selTower = null; G.hintShown = false; G.mergeMode = false;
 }
 
 function hpMulFor(wave) {
@@ -424,6 +432,8 @@ function spawnEnemy(type, mul) {
     speed: base.speed, slow: 1, slowT: 0,
     x: pathPts[0][0], y: pathPts[0][1],
     wob: Math.random() * Math.PI * 2,
+    dashCd: 1 + Math.random() * 2, dashT: 0, trail: [],  // 藍：閃電衝刺
+    buffed: false,                                        // 紅：坦克靈氣加持
   });
 }
 
@@ -442,11 +452,14 @@ function towerAt(c, r) { return G.towers.find(t => t.c === c && t.r === r) || nu
 
 function towerStat(t) {
   const cfg = CONFIG.towers[t.type];
-  const lvl = t.lvl;
-  const dmg = cfg.dmg ? cfg.dmg * Math.pow(cfg.upDmg, lvl - 1) : 0;
-  const range = cfg.range + (cfg.upRange || 0) * (lvl - 1);
-  const slow = cfg.slow ? cfg.slow[lvl - 1] : 0;
-  return { dmg, range, slow, rate: cfg.rate, aoe: cfg.aoe || 0 };
+  const i = t.lvl - 1;
+  return {
+    dmg: cfg.dmg ? cfg.dmg[i] : 0,
+    range: cfg.range[i],
+    slow: cfg.slow ? cfg.slow[i] : 0,
+    rate: cfg.rate[i],
+    aoe: cfg.aoe ? cfg.aoe[i] : 0,
+  };
 }
 function placeTower(type, c, r) {
   const cfg = CONFIG.towers[type];
@@ -456,19 +469,24 @@ function placeTower(type, c, r) {
                   x: cellCx(c), y: cellCy(r), aim: 0 });
   SFX.place();
   addText(cellCx(c), cellCy(r) - 20, "-" + cfg.cost, "#ffd75e", 13, 0.8);
-  if (!G.hintShown) {
+  if (!G.hintShown && G.towers.filter(t => t.type === type).length === 2) {
     G.hintShown = true;
-    addText(cellCx(c), cellCy(r) - 44, "點塔可以升級！", "#8be9fd", 16, 3);
+    addText(cellCx(c), cellCy(r) - 44, "點塔 → 合成，可以升級！", "#8be9fd", 16, 3.5);
   }
 }
-function upgradeTower(t) {
-  const cfg = CONFIG.towers[t.type];
-  if (t.lvl >= 3) return;
-  const cost = cfg.upCost[t.lvl - 1];
-  if (G.coins < cost) return;
-  G.coins -= cost; t.invested += cost; t.lvl++;
+/* 合成：兩座同型同級的塔 → 保留選中那座、等級 +1（最高 Lv3） */
+function mergeCandidates(t) {
+  if (!t || t.lvl >= 3) return [];
+  return G.towers.filter(o => o !== t && o.type === t.type && o.lvl === t.lvl);
+}
+function mergeTowers(keep, eat) {
+  keep.lvl++; keep.invested += eat.invested;
+  G.towers = G.towers.filter(x => x !== eat);
+  G.mergeMode = false; G.selTower = keep;
   SFX.upgrade();
-  addText(t.x, t.y - 24, "升級！Lv" + t.lvl, "#8be9fd", 14, 1);
+  G.fx.push({ kind: "splat", x: eat.x, y: eat.y, color: "#8be9fd", life: 0.4, maxLife: 0.4 });
+  const label = keep.type === "lion" && keep.lvl === 2 ? "螺旋刃！" : "合成！Lv" + keep.lvl;
+  addText(keep.x, keep.y - 26, label, "#8be9fd", 16, 1.2);
 }
 function sellTower(t) {
   const refund = Math.round(t.invested * CONFIG.sellRefund);
@@ -518,12 +536,38 @@ function update(dt) {
     }
   }
 
+  /* 紅史萊姆坦克靈氣：靈氣內的其他史萊姆受傷減免（等效 +20% 血量） */
+  const reds = G.enemies.filter(e => e.type === "red");
+  for (const e of G.enemies) {
+    e.buffed = false;
+    for (const rd of reds) {
+      if (rd !== e && Math.hypot(e.x - rd.x, e.y - rd.y) <= CONFIG.ability.redAuraRange) {
+        e.buffed = true; break;
+      }
+    }
+  }
+
   /* 敵人前進 */
   for (let i = G.enemies.length - 1; i >= 0; i--) {
     const e = G.enemies[i];
     e.slowT -= dt;
     if (e.slowT <= 0) e.slow = 1;
-    e.dist += e.speed * e.slow * dt;
+    /* 藍史萊姆閃電衝刺 */
+    let spd = e.speed;
+    if (e.type === "blue") {
+      e.dashCd -= dt;
+      if (e.dashCd <= 0 && e.dashT <= 0) {
+        e.dashT = CONFIG.ability.blueDashDur;
+        e.dashCd = CONFIG.ability.blueDashCd + Math.random();
+      }
+      if (e.dashT > 0) {
+        e.dashT -= dt;
+        spd *= CONFIG.ability.blueDashMul;
+        e.trail.push({ x: e.x, y: e.y });
+        if (e.trail.length > 6) e.trail.shift();
+      } else if (e.trail.length) e.trail.length = 0;
+    }
+    e.dist += spd * e.slow * dt;
     e.wob += dt * 8;
     if (e.dist >= PATH_LEN) {
       G.enemies.splice(i, 1);
@@ -567,7 +611,8 @@ function update(dt) {
       G.bullets.push({ kind: "ball", x: t.x, y: t.y, tgt: best, dmg: st.dmg, aoe: st.aoe,
                        speed: 260, t: 0 });
     } else {
-      G.bullets.push({ kind: "slash", x: t.x, y: t.y, tgt: best, dmg: st.dmg, speed: 520 });
+      G.bullets.push({ kind: "slash", x: t.x, y: t.y, tgt: best, dmg: st.dmg,
+                       speed: 520, lvl: t.lvl, spin: 0 });
       SFX.shoot();
     }
   }
@@ -588,6 +633,7 @@ function update(dt) {
       G.bullets.splice(i, 1); continue;
     }
     b.x += dx / d * step; b.y += dy / d * step;
+    if (b.spin !== undefined) b.spin += dt * 22;
   }
 
   /* 特效與文字 */
@@ -610,6 +656,7 @@ function explode(x, y, radius, dmg) {
   }
 }
 function damageEnemy(e, dmg) {
+  if (e.buffed) dmg *= CONFIG.ability.redAuraDmgTaken;   // 坦克靈氣減傷
   e.hp -= dmg;
   addText(e.x + (Math.random() * 16 - 8), e.y - 18, Math.round(dmg), "#ffffff", 12, 0.5);
   if (e.hp <= 0 && G.enemies.includes(e)) {
@@ -742,6 +789,14 @@ function drawEntities() {
   }
   for (const t of G.towers) drawTower(t);
 
+  /* 紅史萊姆坦克靈氣範圍（畫在所有敵人下層） */
+  for (const e of G.enemies) {
+    if (e.type !== "red") continue;
+    ctx.fillStyle = "rgba(224,91,91,0.10)";
+    ctx.beginPath(); ctx.arc(e.x, e.y, CONFIG.ability.redAuraRange, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = "rgba(224,91,91,0.35)"; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.arc(e.x, e.y, CONFIG.ability.redAuraRange, 0, Math.PI * 2); ctx.stroke();
+  }
   /* 敵人（依 y 排序讓下面的蓋上面的） */
   const es = [...G.enemies].sort((a, b) => a.y - b.y);
   for (const e of es) {
@@ -754,7 +809,31 @@ function drawEntities() {
       ctx.fillStyle = "rgba(220,235,255,0.45)";
       ctx.beginPath(); ctx.ellipse(e.x, e.y + h * 0.35, dw * 0.5, 6, 0, 0, Math.PI * 2); ctx.fill();
     }
+    /* 藍史萊姆衝刺：殘影 + 閃電 */
+    if (e.dashT > 0) {
+      for (let i = 0; i < e.trail.length; i++) {
+        const tr = e.trail[i];
+        ctx.globalAlpha = 0.08 + i / e.trail.length * 0.18;
+        ctx.drawImage(sp, tr.x - dw / 2, tr.y + h * 0.4 - dh, dw, dh);
+      }
+      ctx.globalAlpha = 1;
+      if (Math.floor(G.time * 14) % 2 === 0) {
+        ctx.strokeStyle = "#ffe94a"; ctx.lineWidth = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(e.x + 2, e.y - h * 0.9 - 12);
+        ctx.lineTo(e.x - 4, e.y - h * 0.9 - 2);
+        ctx.lineTo(e.x + 3, e.y - h * 0.9 - 2);
+        ctx.lineTo(e.x - 3, e.y - h * 0.9 + 8);
+        ctx.stroke();
+      }
+    }
     ctx.drawImage(sp, e.x - dw / 2, e.y + h * 0.4 - dh, dw, dh);
+    /* 被坦克靈氣加持：紅色小盾標記 */
+    if (e.buffed) {
+      ctx.fillStyle = "#ff8b8b";
+      ctx.font = "bold 11px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("▲", e.x + dw * 0.42, e.y - h * 0.5);
+    }
     /* 血條 */
     if (e.hp < e.maxHp) {
       const bw = e.type === "boss" ? 44 : 26;
@@ -774,6 +853,22 @@ function drawEntities() {
       ctx.beginPath(); ctx.arc(b.x, b.y, 6, 0, Math.PI * 2); ctx.fill();
       ctx.fillStyle = "#55555f";
       ctx.beginPath(); ctx.arc(b.x - 2, b.y - 2, 2, 0, Math.PI * 2); ctx.fill();
+    } else if (b.lvl >= 2) {
+      /* 螺旋刃：旋轉四刃 */
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.rotate(b.spin);
+      const bl = b.lvl === 3 ? 11 : 8;
+      ctx.fillStyle = "#e8f4ff";
+      for (let i = 0; i < 4; i++) {
+        ctx.rotate(Math.PI / 2);
+        ctx.beginPath();
+        ctx.moveTo(2, 0); ctx.lineTo(bl, -3); ctx.lineTo(bl + 3, 0);
+        ctx.closePath(); ctx.fill();
+      }
+      ctx.fillStyle = "#8be9fd";
+      ctx.beginPath(); ctx.arc(0, 0, 3, 0, Math.PI * 2); ctx.fill();
+      ctx.restore();
     } else {
       ctx.save();
       ctx.translate(b.x, b.y);
@@ -822,7 +917,7 @@ function drawEntities() {
     const [c, r] = G.hoverCell;
     const ok = cellFree(c, r) && G.coins >= CONFIG.towers[G.selType].cost;
     const cx = cellCx(c), cy = cellCy(r);
-    const rg = CONFIG.towers[G.selType].range;
+    const rg = CONFIG.towers[G.selType].range[0];
     ctx.fillStyle = ok ? "rgba(120,220,120,0.18)" : "rgba(230,90,90,0.2)";
     ctx.beginPath(); ctx.arc(cx, cy, rg, 0, Math.PI * 2); ctx.fill();
     ctx.strokeStyle = ok ? "rgba(120,220,120,0.7)" : "rgba(230,90,90,0.7)";
@@ -953,16 +1048,33 @@ function drawMenus() {
   const m = towerMenuRects();
   if (!m) return;
   const t = G.selTower;
-  const cfg = CONFIG.towers[t.type];
+  /* 合成模式：隱藏面板（避免蓋住候選塔），只畫高亮與提示 */
+  if (G.mergeMode) {
+    const pulse = 0.5 + Math.sin(G.time * 8) * 0.3;
+    for (const c of mergeCandidates(t)) {
+      ctx.strokeStyle = "rgba(139,233,253," + pulse + ")";
+      ctx.lineWidth = 3;
+      ctx.strokeRect(c.c * CELL + 2, OY + c.r * CELL + 2, CELL - 4, CELL - 4);
+    }
+    ctx.strokeStyle = "rgba(255,255,255,0.8)"; ctx.lineWidth = 3;
+    ctx.strokeRect(t.c * CELL + 2, OY + t.r * CELL + 2, CELL - 4, CELL - 4);
+    ctx.font = "bold 15px sans-serif"; ctx.textAlign = "center";
+    ctx.lineWidth = 4; ctx.strokeStyle = "rgba(26,28,44,.9)";
+    const tip = "點一座發亮的塔完成合成（點其他地方取消）";
+    ctx.strokeText(tip, W / 2, OY + 20);
+    ctx.fillStyle = "#8be9fd"; ctx.fillText(tip, W / 2, OY + 20);
+    return;
+  }
   ctx.fillStyle = "rgba(26,28,44,0.94)";
   ctx.fillRect(m.box.x, m.box.y, m.box.w, m.box.h);
   ctx.strokeStyle = "#6a6a8a"; ctx.lineWidth = 2;
   ctx.strokeRect(m.box.x, m.box.y, m.box.w, m.box.h);
-  if (t.lvl < 3) {
-    const cost = cfg.upCost[t.lvl - 1];
-    drawBtn(m.up.x, m.up.y, m.up.w, m.up.h, "升級 💰" + cost, false, G.coins < cost);
-  } else {
+  if (t.lvl >= 3) {
     drawBtn(m.up.x, m.up.y, m.up.w, m.up.h, "已滿級 ★★", false, true);
+  } else {
+    const n = mergeCandidates(t).length;
+    if (n === 0) drawBtn(m.up.x, m.up.y, m.up.w, m.up.h, "合成（需相同塔）", false, true);
+    else drawBtn(m.up.x, m.up.y, m.up.w, m.up.h, G.mergeMode ? "取消合成" : "合成 ▲", G.mergeMode);
   }
   const refund = Math.round(t.invested * CONFIG.sellRefund);
   drawBtn(m.sell.x, m.sell.y, m.sell.w, m.sell.h, "拆除 +💰" + refund, false);
@@ -994,7 +1106,7 @@ function drawTitle() {
 
   drawBtn(START_BTN.x, START_BTN.y, START_BTN.w, START_BTN.h, "▶ 開始遊戲", true);
   ctx.font = "15px sans-serif"; ctx.fillStyle = "#c8cde0";
-  ctx.fillText("點下方選塔 → 點空地蓋塔｜點已蓋的塔 → 升級｜守住 10 波就獲勝", W / 2, 448);
+  ctx.fillText("點下方選塔 → 點空地蓋塔｜兩座相同塔可合成升級｜守住 10 波就獲勝", W / 2, 448);
   if (G.best > 0) {
     ctx.fillStyle = "#ffd75e";
     ctx.fillText("🏆 最高分 " + G.best, W / 2, 476);
@@ -1071,10 +1183,26 @@ canvas.addEventListener("pointerdown", ev => {
   if (inRect(x, y, { x: W - 58, y: 10, w: 48, h: 36 })) {
     muted = !muted; return;
   }
-  /* 塔選單（升級／拆除） */
+  /* 合成模式：面板已隱藏，點候選塔＝合成，點其他地方＝取消（保留選取） */
+  if (G.mergeMode && G.selTower) {
+    if (y > OY && y < BAR_Y) {
+      const c = Math.floor(x / CELL), r = Math.floor((y - OY) / CELL);
+      const tgt = towerAt(c, r);
+      if (tgt && mergeCandidates(G.selTower).includes(tgt)) {
+        mergeTowers(G.selTower, tgt);
+        return;
+      }
+    }
+    G.mergeMode = false;
+    return;
+  }
+  /* 塔選單（合成／拆除） */
   const m = towerMenuRects();
   if (m) {
-    if (inRect(x, y, m.up)) { upgradeTower(G.selTower); return; }
+    if (inRect(x, y, m.up)) {
+      if (mergeCandidates(G.selTower).length) G.mergeMode = true;
+      return;
+    }
     if (inRect(x, y, m.sell)) { sellTower(G.selTower); return; }
     if (!inRect(x, y, m.box)) G.selTower = null;   // 點外面關閉，繼續往下判斷
     else return;
