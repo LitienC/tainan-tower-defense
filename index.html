@@ -1,0 +1,1116 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>台南古蹟保衛戰</title>
+<style>
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: #1a1c2c; overflow: hidden;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+    font-family: "Microsoft JhengHei", "PingFang TC", "Noto Sans TC", sans-serif;
+  }
+  #wrap {
+    position: fixed; inset: 0;
+    display: flex; align-items: center; justify-content: center;
+  }
+  canvas {
+    display: block; touch-action: none;
+    image-rendering: pixelated;
+  }
+  #rotateHint {
+    position: fixed; inset: 0; z-index: 10;
+    background: #1a1c2c; color: #fff;
+    display: none; flex-direction: column;
+    align-items: center; justify-content: center;
+    text-align: center; gap: 16px; font-size: 20px;
+  }
+  #rotateHint .phone {
+    font-size: 56px;
+    animation: rot 1.6s ease-in-out infinite;
+  }
+  @keyframes rot {
+    0%, 25% { transform: rotate(0deg); }
+    60%, 100% { transform: rotate(90deg); }
+  }
+  @media (orientation: portrait) and (max-width: 600px) {
+    #rotateHint { display: flex; }
+  }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game"></canvas></div>
+<div id="rotateHint"><div class="phone">📱</div><div>請把手機轉橫來玩！</div></div>
+<script>
+"use strict";
+/* ============================================================
+   台南古蹟保衛戰 — 單一檔案像素塔防
+   邏輯座標固定 960x540，實際解析度依視窗縮放。
+   ============================================================ */
+
+/* ---------- 平衡參數（現場調難度改這裡就好） ---------- */
+const CONFIG = {
+  startCoins: 130,
+  startLives: 10,
+  wavePrepTime: 6,          // 波與波之間倒數秒數
+  earlyBonusPerSec: 4,      // 提早開波，每剩 1 秒送幾金幣
+  sellRefund: 0.7,
+  waveHpGrowth: 0.16,       // 每波所有怪 HP +16%
+  endlessHpGrowth: 1.18,    // 無盡模式每波再乘這個
+  towers: {
+    lion:   { name: "劍獅",   cost: 50, dmg: 9,  rate: 2.2, range: 105,
+              upCost: [40, 65], upDmg: 1.6, upRange: 12,
+              desc: "單體快攻" },
+    cannon: { name: "安平大砲", cost: 90, dmg: 24, rate: 0.75, range: 135, aoe: 52,
+              upCost: [70, 110], upDmg: 1.7, upRange: 14,
+              desc: "範圍砲擊" },
+    salt:   { name: "鹽山",   cost: 60, slow: [0.45, 0.60, 0.72], rate: 0, range: 95,
+              upCost: [45, 75], upRange: 16,
+              desc: "範圍減速" },
+  },
+  enemies: {
+    green: { hp: 26,  speed: 55, reward: 5,  score: 10,  dmg: 1, r: 14 },
+    blue:  { hp: 20,  speed: 92, reward: 7,  score: 15,  dmg: 1, r: 13 },
+    red:   { hp: 100, speed: 38, reward: 12, score: 25,  dmg: 2, r: 16 },
+    boss:  { hp: 720, speed: 26, reward: 70, score: 150, dmg: 4, r: 26 },
+  },
+};
+
+/* 波次表：每組 [類型, 數量, 間隔秒] */
+const WAVES = [
+  [["green", 8, 0.9]],
+  [["green", 12, 0.7]],
+  [["green", 8, 0.7], ["blue", 5, 0.8]],
+  [["blue", 10, 0.6], ["green", 6, 0.7]],
+  [["boss", 1, 1], ["green", 8, 0.6]],
+  [["green", 12, 0.5], ["blue", 8, 0.6]],
+  [["red", 8, 1.0]],
+  [["blue", 12, 0.45], ["red", 8, 0.9]],
+  [["green", 14, 0.4], ["blue", 10, 0.5], ["red", 10, 0.8]],
+  [["boss", 2, 3.0], ["red", 8, 0.8], ["blue", 10, 0.45]],
+];
+function endlessWave(n) { // n = 11, 12, ...
+  const k = n - 10;
+  return [
+    ["green", 10 + k * 2, 0.4],
+    ["blue", 8 + k, 0.45],
+    ["red", 6 + k, 0.7],
+    ["boss", Math.ceil(k / 2), 4],
+  ];
+}
+
+/* ---------- 版面常數 ---------- */
+const W = 960, H = 540;
+const CELL = 40, COLS = 24, ROWS = 10, OY = 56;   // 棋盤區 y = 56..456
+const BAR_Y = 456;                                 // 下方工具列
+const PAL = { outline: "#1a1c2c", grass1: "#9fcc7a", grass2: "#96c471",
+              sand: "#e3c98b", sandEdge: "#c0a15e", hud: "#232336" };
+const SLIME_COLORS = {
+  green: { B: "#63c74d", D: "#3e8948" },
+  blue:  { B: "#4fa4e8", D: "#2e6fb0" },
+  red:   { B: "#e05b5b", D: "#a93b3b" },
+  boss:  { B: "#a06be0", D: "#6f42a8" },
+};
+
+/* 路徑轉折點（格座標） */
+const WAYPOINTS = [[-1.5, 1], [20, 1], [20, 4], [3, 4], [3, 7], [21.4, 7]];
+const cellCx = c => (c + 0.5) * CELL;
+const cellCy = r => OY + (r + 0.5) * CELL;
+
+/* 折線取樣：算總長 + 標記路徑格 */
+const pathPts = WAYPOINTS.map(([c, r]) => [cellCx(c), cellCy(r)]);
+let PATH_LEN = 0;
+const segLens = [];
+for (let i = 1; i < pathPts.length; i++) {
+  const d = Math.hypot(pathPts[i][0] - pathPts[i - 1][0], pathPts[i][1] - pathPts[i - 1][1]);
+  segLens.push(d); PATH_LEN += d;
+}
+function pointAt(dist) {
+  let d = dist;
+  for (let i = 0; i < segLens.length; i++) {
+    if (d <= segLens[i]) {
+      const t = d / segLens[i];
+      return [pathPts[i][0] + (pathPts[i + 1][0] - pathPts[i][0]) * t,
+              pathPts[i][1] + (pathPts[i + 1][1] - pathPts[i][1]) * t];
+    }
+    d -= segLens[i];
+  }
+  return pathPts[pathPts.length - 1];
+}
+const pathCells = new Set();
+for (let d = 0; d < PATH_LEN; d += 6) {
+  const [x, y] = pointAt(d);
+  const c = Math.floor(x / CELL), r = Math.floor((y - OY) / CELL);
+  if (c >= 0 && c < COLS && r >= 0 && r < ROWS) pathCells.add(c + "," + r);
+}
+
+/* 被占用的裝飾／基地格 */
+const BASE_CELLS = [[21, 6], [22, 6], [21, 7], [22, 7]];          // 赤崁樓
+const DECOR_ANPING = [[0, 8], [1, 8], [0, 9], [1, 9]];            // 安平古堡
+const DECOR_HAYASHI = [[22, 0], [23, 0], [22, 1], [23, 1]];       // 林百貨
+const blockedCells = new Set();
+[...BASE_CELLS, ...DECOR_ANPING, ...DECOR_HAYASHI].forEach(([c, r]) => blockedCells.add(c + "," + r));
+
+/* ---------- 像素 Sprite 工廠 ---------- */
+function makeSprite(rows, colors, scale) {
+  const h = rows.length, w = rows[0].length;
+  const cv = document.createElement("canvas");
+  cv.width = w * scale; cv.height = h * scale;
+  const c2 = cv.getContext("2d");
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const ch = rows[y][x];
+    if (ch === "." || !colors[ch]) continue;
+    c2.fillStyle = colors[ch];
+    c2.fillRect(x * scale, y * scale, scale, scale);
+  }
+  return cv;
+}
+
+const SLIME_MAP = [
+  "..KKKKKKKK..",
+  ".KBBBBBBBBK.",
+  "KBBBBBBBBBBK",
+  "KBWPBBBBWPBK",
+  "KBWPBBBBWPBK",
+  "KBBBBKKBBBBK",
+  "KBBBBBBBBBBK",
+  "KDBBBBBBBBDK",
+  ".KDDDDDDDDK.",
+  "..KKKKKKKK..",
+];
+const slimeSprites = {};
+for (const t in SLIME_COLORS) {
+  slimeSprites[t] = makeSprite(SLIME_MAP,
+    { K: PAL.outline, B: SLIME_COLORS[t].B, D: SLIME_COLORS[t].D, W: "#ffffff", P: "#1a1c2c" }, 3);
+}
+
+const LION_MAP = [
+  ".KKKKKKKKKK.",
+  "KOOOOOOOOOOK",
+  "KOFFFFFFFFOK",
+  "KOFWPFFWPFOK",
+  "KOFFFFFFFFOK",
+  "KOFFRRRRFFOK",
+  "KGGGGGGGGGGK",
+  "KOFFRKKRFFOK",
+  "KOFFFFFFFFOK",
+  "KOOOOOOOOOOK",
+  ".KKKKKKKKKK.",
+];
+const lionSprite = makeSprite(LION_MAP,
+  { K: PAL.outline, O: "#e07b39", F: "#f2c14e", W: "#ffffff", P: "#1a1c2c", R: "#c9302c", G: "#dfe6ee" }, 3);
+
+const SALT_MAP = [
+  ".....KK.....",
+  "....KWWK....",
+  "....KWWK....",
+  "...KWGWWK...",
+  "...KWWWWK...",
+  "..KWWWGWWK..",
+  "..KWGWWWWK..",
+  ".KWWWWWGWWK.",
+  ".KWGWWWWWWK.",
+  "KWWWWWGWWWWK",
+  "KKKKKKKKKKKK",
+];
+const saltSprite = makeSprite(SALT_MAP,
+  { K: PAL.outline, W: "#f4f4f0", G: "#c9cdd4" }, 3);
+
+/* 赤崁樓 20x20，scale 4 -> 80x80 */
+const CHIHKAN_MAP = [
+  "........KKKK........",
+  ".......KRRRRK.......",
+  ".....KKRRRRRRKK.....",
+  "...KKRRRRRRRRRRKK...",
+  "..KRRRRRRRRRRRRRRK..",
+  "..KK.KCPCCCCPCK.KK..",
+  ".....KCPCWWCPCK.....",
+  ".....KCPCWWCPCK.....",
+  "....KKKKKKKKKKKK....",
+  "...KRRRRRRRRRRRRK...",
+  ".KKRRRRRRRRRRRRRRKK.",
+  "KRRRRRRRRRRRRRRRRRRK",
+  "KK.KCPCCCCCCCCPCK.KK",
+  "...KCPCCWWWWCCPCK...",
+  "...KCPCCWWWWCCPCK...",
+  "...KCPCCWWWWCCPCK...",
+  "..KSSSSSSSSSSSSSSK..",
+  ".KSSSSSSSGGSSSSSSSK.",
+  ".KSSSSSSSGGSSSSSSSK.",
+  ".KKKKKKKKKKKKKKKKKK.",
+];
+const chihkanSprite = makeSprite(CHIHKAN_MAP,
+  { K: PAL.outline, R: "#a8443a", C: "#f0e3c8", P: "#c0392b", W: "#5a4632", S: "#b8b0a0", G: "#6b5a44" }, 4);
+
+/* 安平古堡 20x20，scale 4 -> 80x80（白牆紅頂小砲台＋老榕樹） */
+const ANPING_MAP = [
+  "....................",
+  "..........KK...T....",
+  ".........KFFK.TTTT..",
+  ".........KFFK.TTTTT.",
+  "......KKKKWWKKKTTTT.",
+  "......KWWWWWWWK.TT..",
+  "......KWWWWWWWK.KK..",
+  "..KKKKKWWWWWWWKKKK..",
+  ".KRRRRRRRRRRRRRRRRK.",
+  ".KWWWWWWWWWWWWWWWWK.",
+  ".KWWWKWWWWWWKWWWWWK.",
+  ".KWWWKWWGGWWKWWWWWK.",
+  ".KWWWWWWGGWWWWWWWWK.",
+  ".KKKKKKKKKKKKKKKKKK.",
+  "....................",
+];
+const anpingSprite = makeSprite(ANPING_MAP,
+  { K: PAL.outline, W: "#f2ede2", R: "#c05a4a", F: "#e0b13e", G: "#6b5a44", T: "#4e8f4a" }, 4);
+
+/* 林百貨 16x20, scale 4（米色老百貨，格子窗＋頂樓） */
+const HAYASHI_MAP = [
+  "....KKKKKK......",
+  "....KDDDDK......",
+  "..KKKKKKKKKKKK..",
+  "..KCCCCCCCCCCK..",
+  "..KCWCWCWCWCCK..",
+  "..KCCCCCCCCCCK..",
+  "..KCWCWCWCWCCK..",
+  "..KCCCCCCCCCCK..",
+  "..KCWCWCWCWCCK..",
+  "..KCCCCCCCCCCK..",
+  "..KCWCWCWCWCCK..",
+  "..KCCCCCCCCCCK..",
+  "..KKKKKKKKKKKK..",
+];
+const hayashiSprite = makeSprite(HAYASHI_MAP,
+  { K: PAL.outline, C: "#ddd0b0", W: "#7a6a50", D: "#8a4a3a" }, 4);
+
+/* 鳳凰木（台南市樹）12x12 scale 3 */
+const TREE_MAP = [
+  "....KKKK....",
+  "..KKRRRRKK..",
+  ".KRRFRRRRRK.",
+  ".KRRRRRFRRK.",
+  "KRRFRRRRRRRK" + "",
+  "KRRRRRFRRRRK",
+  ".KRRRRRRRRK.",
+  "..KKRKKRKK..",
+  "....KGGK....",
+  "....KGGK....",
+  "...KGGGGK...",
+  "...KKKKKK...",
+];
+const treeSprite = makeSprite(TREE_MAP,
+  { K: PAL.outline, R: "#d9534f", F: "#f0906a", G: "#7a5a3a" }, 3);
+const TREES = [[9, 9], [15, 9], [6, 0]];
+
+/* ---------- 畫布與縮放 ---------- */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+let viewScale = 1;
+function resize() {
+  const vw = window.innerWidth, vh = window.innerHeight;
+  const s = Math.min(vw / W, vh / H);
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.style.width = (W * s) + "px";
+  canvas.style.height = (H * s) + "px";
+  canvas.width = Math.round(W * s * dpr);
+  canvas.height = Math.round(H * s * dpr);
+  viewScale = s * dpr;
+}
+window.addEventListener("resize", resize);
+resize();
+
+/* ---------- 音效（WebAudio 合成，無外部檔案） ---------- */
+let audioCtx = null, muted = false, lastShotSfx = 0;
+function ensureAudio() {
+  if (!audioCtx) {
+    try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+  }
+  if (audioCtx && audioCtx.state === "suspended") audioCtx.resume();
+}
+function beep(freq, dur, type, vol, slideTo) {
+  if (muted || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.type = type || "square"; o.frequency.setValueAtTime(freq, t);
+  if (slideTo) o.frequency.exponentialRampToValueAtTime(slideTo, t + dur);
+  g.gain.setValueAtTime(vol || 0.08, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g).connect(audioCtx.destination);
+  o.start(t); o.stop(t + dur + 0.02);
+}
+function noiseBurst(dur, vol) {
+  if (muted || !audioCtx) return;
+  const t = audioCtx.currentTime;
+  const len = Math.floor(audioCtx.sampleRate * dur);
+  const buf = audioCtx.createBuffer(1, len, audioCtx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+  const src = audioCtx.createBufferSource(); src.buffer = buf;
+  const g = audioCtx.createGain(); g.gain.value = vol || 0.15;
+  src.connect(g).connect(audioCtx.destination); src.start(t);
+}
+const SFX = {
+  place: () => beep(520, 0.09, "square", 0.07, 780),
+  upgrade: () => { beep(440, 0.08, "square", 0.07); setTimeout(() => beep(660, 0.1, "square", 0.07), 70); },
+  sell: () => beep(400, 0.12, "sawtooth", 0.06, 200),
+  shoot: () => { const n = performance.now(); if (n - lastShotSfx > 70) { lastShotSfx = n; beep(880, 0.04, "square", 0.03, 660); } },
+  boom: () => { noiseBurst(0.18, 0.12); beep(120, 0.15, "triangle", 0.1, 60); },
+  coin: () => beep(990, 0.07, "square", 0.05, 1320),
+  leak: () => beep(160, 0.3, "sawtooth", 0.12, 80),
+  wave: () => { beep(392, 0.1, "square", 0.07); setTimeout(() => beep(523, 0.12, "square", 0.07), 110); },
+  win: () => [523, 659, 784, 1047].forEach((f, i) => setTimeout(() => beep(f, 0.18, "square", 0.08), i * 150)),
+  lose: () => [392, 330, 262, 196].forEach((f, i) => setTimeout(() => beep(f, 0.2, "sawtooth", 0.08), i * 180)),
+};
+
+/* ---------- 遊戲狀態 ---------- */
+const G = {
+  scene: "title",          // title | play | win | lose
+  coins: 0, lives: 0, wave: 0, score: 0,
+  best: parseInt(localStorage.getItem("tntd_best") || "0", 10),
+  speed: 1,
+  endless: false,
+  enemies: [], towers: [], bullets: [], fx: [], texts: [],
+  spawnQueue: [], spawnTimer: 0,
+  prepTimer: 0, waveActive: false,
+  selType: null,           // 工具列選中的塔種
+  selTower: null,          // 點選中的已建塔
+  hoverCell: null,
+  shake: 0,
+  time: 0,
+};
+
+function resetGame() {
+  G.coins = CONFIG.startCoins; G.lives = CONFIG.startLives;
+  G.wave = 0; G.score = 0; G.speed = 1; G.endless = false;
+  G.enemies = []; G.towers = []; G.bullets = []; G.fx = []; G.texts = [];
+  G.spawnQueue = []; G.waveActive = false;
+  G.prepTimer = CONFIG.wavePrepTime;
+  G.selType = null; G.selTower = null; G.hintShown = false;
+}
+
+function hpMulFor(wave) {
+  let m = 1 + CONFIG.waveHpGrowth * (wave - 1);
+  if (wave > 10) m *= Math.pow(CONFIG.endlessHpGrowth, wave - 10);
+  return m;
+}
+
+function startWave() {
+  G.wave++;
+  G.waveActive = true;
+  const def = G.wave <= 10 ? WAVES[G.wave - 1] : endlessWave(G.wave);
+  const mul = hpMulFor(G.wave);
+  G.spawnQueue = [];
+  let t = 0.5;
+  // 各組交錯排進時間軸
+  const groups = def.map(([type, count, gap]) => ({ type, count, gap, next: t }));
+  let remaining = groups.reduce((s, g2) => s + g2.count, 0);
+  while (remaining > 0) {
+    let soonest = null;
+    for (const g2 of groups) if (g2.count > 0 && (!soonest || g2.next < soonest.next)) soonest = g2;
+    G.spawnQueue.push({ at: soonest.next, type: soonest.type, mul });
+    soonest.next += soonest.gap; soonest.count--; remaining--;
+  }
+  G.spawnTimer = 0;
+  SFX.wave();
+  addText(W / 2, 200, "第 " + G.wave + " 波" + (G.wave > 10 ? "（無盡）" : "／10"), "#ffffff", 24, 1.5);
+}
+
+function spawnEnemy(type, mul) {
+  const base = CONFIG.enemies[type];
+  G.enemies.push({
+    type, dist: 0,
+    hp: base.hp * mul, maxHp: base.hp * mul,
+    speed: base.speed, slow: 1, slowT: 0,
+    x: pathPts[0][0], y: pathPts[0][1],
+    wob: Math.random() * Math.PI * 2,
+  });
+}
+
+function addText(x, y, str, color, size, life) {
+  G.texts.push({ x, y, str, color, size: size || 14, life: life || 0.9, maxLife: life || 0.9 });
+}
+
+/* ---------- 塔操作 ---------- */
+function cellFree(c, r) {
+  if (c < 0 || c >= COLS || r < 0 || r >= ROWS) return false;
+  const k = c + "," + r;
+  if (pathCells.has(k) || blockedCells.has(k)) return false;
+  return !G.towers.some(t => t.c === c && t.r === r);
+}
+function towerAt(c, r) { return G.towers.find(t => t.c === c && t.r === r) || null; }
+
+function towerStat(t) {
+  const cfg = CONFIG.towers[t.type];
+  const lvl = t.lvl;
+  const dmg = cfg.dmg ? cfg.dmg * Math.pow(cfg.upDmg, lvl - 1) : 0;
+  const range = cfg.range + (cfg.upRange || 0) * (lvl - 1);
+  const slow = cfg.slow ? cfg.slow[lvl - 1] : 0;
+  return { dmg, range, slow, rate: cfg.rate, aoe: cfg.aoe || 0 };
+}
+function placeTower(type, c, r) {
+  const cfg = CONFIG.towers[type];
+  if (G.coins < cfg.cost || !cellFree(c, r)) return;
+  G.coins -= cfg.cost;
+  G.towers.push({ type, c, r, lvl: 1, cool: 0, invested: cfg.cost,
+                  x: cellCx(c), y: cellCy(r), aim: 0 });
+  SFX.place();
+  addText(cellCx(c), cellCy(r) - 20, "-" + cfg.cost, "#ffd75e", 13, 0.8);
+  if (!G.hintShown) {
+    G.hintShown = true;
+    addText(cellCx(c), cellCy(r) - 44, "點塔可以升級！", "#8be9fd", 16, 3);
+  }
+}
+function upgradeTower(t) {
+  const cfg = CONFIG.towers[t.type];
+  if (t.lvl >= 3) return;
+  const cost = cfg.upCost[t.lvl - 1];
+  if (G.coins < cost) return;
+  G.coins -= cost; t.invested += cost; t.lvl++;
+  SFX.upgrade();
+  addText(t.x, t.y - 24, "升級！Lv" + t.lvl, "#8be9fd", 14, 1);
+}
+function sellTower(t) {
+  const refund = Math.round(t.invested * CONFIG.sellRefund);
+  G.coins += refund;
+  G.towers = G.towers.filter(x => x !== t);
+  G.selTower = null;
+  SFX.sell();
+  addText(t.x, t.y - 20, "+" + refund, "#ffd75e", 13, 0.9);
+}
+
+/* ---------- 主迴圈 ---------- */
+let lastT = performance.now();
+function loop(now) {
+  requestAnimationFrame(loop);
+  // 背景載入或旋轉時 resize 事件可能沒觸發，每幀自我修正
+  const wantW = W * Math.min(window.innerWidth / W, window.innerHeight / H);
+  if (canvas.width === 0 || Math.abs(canvas.clientWidth - wantW) > 2) resize();
+  let dt = Math.min((now - lastT) / 1000, 0.05);
+  lastT = now;
+  if (G.scene === "play") {
+    for (let i = 0; i < G.speed; i++) update(dt);
+  }
+  G.time += dt;
+  render();
+}
+
+function update(dt) {
+  /* 波次節奏 */
+  if (!G.waveActive) {
+    G.prepTimer -= dt;
+    if (G.prepTimer <= 0) startWave();
+  } else {
+    /* 生怪 */
+    G.spawnTimer += dt;
+    while (G.spawnQueue.length && G.spawnQueue[0].at <= G.spawnTimer) {
+      const s = G.spawnQueue.shift();
+      spawnEnemy(s.type, s.mul);
+    }
+    /* 波結束判定 */
+    if (!G.spawnQueue.length && !G.enemies.length) {
+      G.waveActive = false;
+      const bonus = 20 + G.wave * 5;
+      G.coins += bonus; G.score += 50;
+      addText(W / 2, 220, "過關獎勵 +" + bonus + " 金幣", "#ffd75e", 18, 1.4);
+      if (G.wave === 10 && !G.endless) { winGame(); return; }
+      G.prepTimer = CONFIG.wavePrepTime;
+    }
+  }
+
+  /* 敵人前進 */
+  for (let i = G.enemies.length - 1; i >= 0; i--) {
+    const e = G.enemies[i];
+    e.slowT -= dt;
+    if (e.slowT <= 0) e.slow = 1;
+    e.dist += e.speed * e.slow * dt;
+    e.wob += dt * 8;
+    if (e.dist >= PATH_LEN) {
+      G.enemies.splice(i, 1);
+      G.lives -= CONFIG.enemies[e.type].dmg;
+      G.shake = 0.35; SFX.leak();
+      addText(pathPts[pathPts.length - 1][0], pathPts[pathPts.length - 1][1] - 40,
+              "-" + CONFIG.enemies[e.type].dmg + " ❤", "#ff6b6b", 18, 1.2);
+      if (G.lives <= 0) { loseGame(); return; }
+      continue;
+    }
+    const [x, y] = pointAt(e.dist);
+    e.x = x; e.y = y;
+  }
+
+  /* 塔攻擊 */
+  for (const t of G.towers) {
+    const st = towerStat(t);
+    if (t.type === "salt") {
+      for (const e of G.enemies) {
+        if (Math.hypot(e.x - t.x, e.y - t.y) <= st.range + CONFIG.enemies[e.type].r) {
+          const s = 1 - st.slow;
+          if (s < e.slow) { e.slow = s; }
+          e.slowT = Math.max(e.slowT, 0.25);
+        }
+      }
+      continue;
+    }
+    t.cool -= dt;
+    if (t.cool > 0) continue;
+    /* 找射程內走最前面的敵人 */
+    let best = null;
+    for (const e of G.enemies) {
+      if (Math.hypot(e.x - t.x, e.y - t.y) <= st.range + CONFIG.enemies[e.type].r) {
+        if (!best || e.dist > best.dist) best = e;
+      }
+    }
+    if (!best) continue;
+    t.cool = 1 / st.rate;
+    t.aim = Math.atan2(best.y - t.y, best.x - t.x);
+    if (t.type === "cannon") {
+      G.bullets.push({ kind: "ball", x: t.x, y: t.y, tgt: best, dmg: st.dmg, aoe: st.aoe,
+                       speed: 260, t: 0 });
+    } else {
+      G.bullets.push({ kind: "slash", x: t.x, y: t.y, tgt: best, dmg: st.dmg, speed: 520 });
+      SFX.shoot();
+    }
+  }
+
+  /* 子彈 */
+  for (let i = G.bullets.length - 1; i >= 0; i--) {
+    const b = G.bullets[i];
+    if (!G.enemies.includes(b.tgt)) {          // 目標已死：砲彈在原地爆，斬擊消失
+      if (b.kind === "ball") explode(b.x, b.y, b.aoe, b.dmg);
+      G.bullets.splice(i, 1); continue;
+    }
+    const dx = b.tgt.x - b.x, dy = b.tgt.y - b.y;
+    const d = Math.hypot(dx, dy);
+    const step = b.speed * dt;
+    if (d <= step + CONFIG.enemies[b.tgt.type].r) {
+      if (b.kind === "ball") explode(b.tgt.x, b.tgt.y, b.aoe, b.dmg);
+      else damageEnemy(b.tgt, b.dmg);
+      G.bullets.splice(i, 1); continue;
+    }
+    b.x += dx / d * step; b.y += dy / d * step;
+  }
+
+  /* 特效與文字 */
+  for (let i = G.fx.length - 1; i >= 0; i--) {
+    const f = G.fx[i]; f.life -= dt;
+    if (f.life <= 0) G.fx.splice(i, 1);
+  }
+  for (let i = G.texts.length - 1; i >= 0; i--) {
+    const f = G.texts[i]; f.life -= dt; f.y -= 22 * dt;
+    if (f.life <= 0) G.texts.splice(i, 1);
+  }
+  G.shake = Math.max(0, G.shake - dt);
+}
+
+function explode(x, y, radius, dmg) {
+  SFX.boom();
+  G.fx.push({ kind: "boom", x, y, r: radius, life: 0.28, maxLife: 0.28 });
+  for (const e of [...G.enemies]) {
+    if (Math.hypot(e.x - x, e.y - y) <= radius + CONFIG.enemies[e.type].r) damageEnemy(e, dmg);
+  }
+}
+function damageEnemy(e, dmg) {
+  e.hp -= dmg;
+  addText(e.x + (Math.random() * 16 - 8), e.y - 18, Math.round(dmg), "#ffffff", 12, 0.5);
+  if (e.hp <= 0 && G.enemies.includes(e)) {
+    const base = CONFIG.enemies[e.type];
+    G.enemies = G.enemies.filter(x => x !== e);
+    G.coins += base.reward; G.score += base.score;
+    SFX.coin();
+    G.fx.push({ kind: "splat", x: e.x, y: e.y, color: SLIME_COLORS[e.type].B, life: 0.4, maxLife: 0.4 });
+    addText(e.x, e.y - 8, "+" + base.reward, "#ffd75e", 13, 0.8);
+  }
+}
+
+function winGame() {
+  G.scene = "win";
+  G.score += G.lives * 20;
+  saveBest(); SFX.win();
+}
+function loseGame() {
+  G.scene = "lose";
+  saveBest(); SFX.lose();
+}
+function saveBest() {
+  if (G.score > G.best) {
+    G.best = G.score;
+    localStorage.setItem("tntd_best", String(G.best));
+  }
+}
+
+/* ---------- 繪製 ---------- */
+function render() {
+  ctx.setTransform(viewScale, 0, 0, viewScale, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  if (G.shake > 0) {
+    ctx.translate((Math.random() - 0.5) * 8 * G.shake, (Math.random() - 0.5) * 8 * G.shake);
+  }
+  drawBoard();
+  if (G.scene === "title") { drawTitle(); return; }
+  drawEntities();
+  drawHud();
+  drawBar();
+  drawMenus();
+  if (G.scene === "win") drawEnd(true);
+  if (G.scene === "lose") drawEnd(false);
+}
+
+function drawBoard() {
+  /* 草地棋盤 */
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    ctx.fillStyle = (c + r) % 2 ? PAL.grass1 : PAL.grass2;
+    ctx.fillRect(c * CELL, OY + r * CELL, CELL, CELL);
+  }
+  /* 路徑 */
+  ctx.fillStyle = PAL.sandEdge;
+  for (const k of pathCells) {
+    const [c, r] = k.split(",").map(Number);
+    ctx.fillRect(c * CELL, OY + r * CELL, CELL, CELL);
+  }
+  ctx.fillStyle = PAL.sand;
+  for (const k of pathCells) {
+    const [c, r] = k.split(",").map(Number);
+    ctx.fillRect(c * CELL + 3, OY + r * CELL + 3, CELL - 6, CELL - 6);
+  }
+  /* 起點箭頭 */
+  ctx.fillStyle = "#8f6f3f";
+  const sy = cellCy(1);
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath();
+    ctx.moveTo(6 + i * 14, sy - 10); ctx.lineTo(16 + i * 14, sy); ctx.lineTo(6 + i * 14, sy + 10);
+    ctx.closePath(); ctx.fill();
+  }
+  /* 裝飾建築 */
+  ctx.drawImage(anpingSprite, 0, OY + 8 * CELL + 10);
+  drawLabel("安平古堡", CELL, OY + 10 * CELL - 4);
+  ctx.drawImage(hayashiSprite, 22 * CELL - 2, OY + 0 * CELL + 14);
+  drawLabel("林百貨", 23 * CELL, OY + 2 * CELL - 2);
+  for (const [c, r] of TREES) {
+    ctx.drawImage(treeSprite, c * CELL + 2, OY + r * CELL + 2);
+  }
+  /* 赤崁樓（基地） */
+  ctx.drawImage(chihkanSprite, 21 * CELL, OY + 6 * CELL);
+  drawLabel("赤崁樓", 22 * CELL, OY + 6 * CELL - 4);
+}
+function drawLabel(str, cx, y) {
+  ctx.font = "bold 11px sans-serif";
+  ctx.textAlign = "center";
+  ctx.lineWidth = 3; ctx.strokeStyle = "rgba(26,28,44,.85)";
+  ctx.strokeText(str, cx, y);
+  ctx.fillStyle = "#fff"; ctx.fillText(str, cx, y);
+}
+
+function drawTower(t) {
+  const st = towerStat(t);
+  /* 石座 */
+  ctx.fillStyle = "#8d8677";
+  ctx.fillRect(t.x - 15, t.y + 6, 30, 10);
+  ctx.fillStyle = "#a49d8d";
+  ctx.fillRect(t.x - 15, t.y + 4, 30, 6);
+  if (t.type === "lion") {
+    ctx.drawImage(lionSprite, t.x - 18, t.y - 22);
+  } else if (t.type === "salt") {
+    ctx.drawImage(saltSprite, t.x - 18, t.y - 22);
+  } else {
+    /* 大砲：砲管朝目標 */
+    ctx.save();
+    ctx.translate(t.x, t.y - 4);
+    ctx.fillStyle = "#4a4a55";
+    ctx.beginPath(); ctx.arc(0, 0, 11, 0, Math.PI * 2); ctx.fill();
+    ctx.rotate(t.aim);
+    ctx.fillStyle = "#2e2e38";
+    ctx.fillRect(0, -5, 24, 10);
+    ctx.fillRect(22, -6, 4, 12);
+    ctx.restore();
+    ctx.fillStyle = "#6b3b2a";
+    ctx.beginPath(); ctx.arc(t.x - 9, t.y + 8, 5, 0, Math.PI * 2); ctx.fill();
+    ctx.beginPath(); ctx.arc(t.x + 9, t.y + 8, 5, 0, Math.PI * 2); ctx.fill();
+  }
+  /* 等級星星 */
+  ctx.fillStyle = "#ffd75e";
+  ctx.font = "bold 10px sans-serif"; ctx.textAlign = "center";
+  ctx.fillText("★".repeat(t.lvl - 1), t.x, t.y + 26);
+}
+
+function drawEntities() {
+  /* 鹽山光環（畫在敵人下層） */
+  for (const t of G.towers) {
+    if (t.type !== "salt") continue;
+    const st = towerStat(t);
+    ctx.fillStyle = "rgba(240,245,255,0.13)";
+    ctx.beginPath(); ctx.arc(t.x, t.y, st.range, 0, Math.PI * 2); ctx.fill();
+  }
+  for (const t of G.towers) drawTower(t);
+
+  /* 敵人（依 y 排序讓下面的蓋上面的） */
+  const es = [...G.enemies].sort((a, b) => a.y - b.y);
+  for (const e of es) {
+    const sp = slimeSprites[e.type];
+    const squish = 1 + Math.sin(e.wob) * 0.12;
+    const scale = e.type === "boss" ? 1.8 : 1;
+    const w = sp.width * scale, h = sp.height * scale;
+    const dw = w * (2 - squish) * 0.9, dh = h * squish * 0.9;
+    if (e.slow < 1) {          // 被鹽減速：藍白光暈
+      ctx.fillStyle = "rgba(220,235,255,0.45)";
+      ctx.beginPath(); ctx.ellipse(e.x, e.y + h * 0.35, dw * 0.5, 6, 0, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.drawImage(sp, e.x - dw / 2, e.y + h * 0.4 - dh, dw, dh);
+    /* 血條 */
+    if (e.hp < e.maxHp) {
+      const bw = e.type === "boss" ? 44 : 26;
+      ctx.fillStyle = "#1a1c2c";
+      ctx.fillRect(e.x - bw / 2 - 1, e.y - h * 0.65 - 1, bw + 2, 5);
+      ctx.fillStyle = "#e05b5b";
+      ctx.fillRect(e.x - bw / 2, e.y - h * 0.65, bw, 3);
+      ctx.fillStyle = "#63c74d";
+      ctx.fillRect(e.x - bw / 2, e.y - h * 0.65, bw * Math.max(0, e.hp / e.maxHp), 3);
+    }
+  }
+
+  /* 子彈 */
+  for (const b of G.bullets) {
+    if (b.kind === "ball") {
+      ctx.fillStyle = "#22222c";
+      ctx.beginPath(); ctx.arc(b.x, b.y, 6, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#55555f";
+      ctx.beginPath(); ctx.arc(b.x - 2, b.y - 2, 2, 0, Math.PI * 2); ctx.fill();
+    } else {
+      ctx.save();
+      ctx.translate(b.x, b.y);
+      ctx.rotate(Math.atan2(b.tgt.y - b.y, b.tgt.x - b.x));
+      ctx.fillStyle = "#fff8d0";
+      ctx.fillRect(-8, -2, 16, 4);
+      ctx.restore();
+    }
+  }
+
+  /* 特效 */
+  for (const f of G.fx) {
+    const p = 1 - f.life / f.maxLife;
+    if (f.kind === "boom") {
+      ctx.strokeStyle = "rgba(255,160,60," + (1 - p) + ")";
+      ctx.lineWidth = 5;
+      ctx.beginPath(); ctx.arc(f.x, f.y, f.r * p, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = "rgba(255,220,120," + (0.5 * (1 - p)) + ")";
+      ctx.beginPath(); ctx.arc(f.x, f.y, f.r * p * 0.7, 0, Math.PI * 2); ctx.fill();
+    } else if (f.kind === "splat") {
+      ctx.fillStyle = f.color;
+      for (let i = 0; i < 6; i++) {
+        const a = i / 6 * Math.PI * 2;
+        const d = 18 * p;
+        ctx.globalAlpha = 1 - p;
+        ctx.fillRect(f.x + Math.cos(a) * d - 3, f.y + Math.sin(a) * d - 3, 6, 6);
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  /* 浮動文字 */
+  for (const f of G.texts) {
+    ctx.globalAlpha = Math.min(1, f.life / (f.maxLife * 0.4));
+    ctx.font = "bold " + f.size + "px sans-serif";
+    ctx.textAlign = "center";
+    ctx.lineWidth = 3; ctx.strokeStyle = "rgba(26,28,44,.8)";
+    ctx.strokeText(f.str, f.x, f.y);
+    ctx.fillStyle = f.color;
+    ctx.fillText(f.str, f.x, f.y);
+    ctx.globalAlpha = 1;
+  }
+
+  /* 選塔種時：滑過格子的提示與射程 */
+  if (G.selType && G.hoverCell) {
+    const [c, r] = G.hoverCell;
+    const ok = cellFree(c, r) && G.coins >= CONFIG.towers[G.selType].cost;
+    const cx = cellCx(c), cy = cellCy(r);
+    const rg = CONFIG.towers[G.selType].range;
+    ctx.fillStyle = ok ? "rgba(120,220,120,0.18)" : "rgba(230,90,90,0.2)";
+    ctx.beginPath(); ctx.arc(cx, cy, rg, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = ok ? "rgba(120,220,120,0.7)" : "rgba(230,90,90,0.7)";
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(cx, cy, rg, 0, Math.PI * 2); ctx.stroke();
+    ctx.fillStyle = ok ? "rgba(120,220,120,0.4)" : "rgba(230,90,90,0.4)";
+    ctx.fillRect(c * CELL, OY + r * CELL, CELL, CELL);
+  }
+  /* 點選已建塔：顯示射程 */
+  if (G.selTower) {
+    const st = towerStat(G.selTower);
+    ctx.strokeStyle = "rgba(255,255,255,0.6)"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(G.selTower.x, G.selTower.y, st.range, 0, Math.PI * 2); ctx.stroke();
+  }
+}
+
+/* ---------- HUD 與工具列 ---------- */
+function drawHud() {
+  ctx.fillStyle = PAL.hud;
+  ctx.fillRect(0, 0, W, OY);
+  ctx.textAlign = "left";
+  ctx.font = "bold 20px sans-serif";
+  ctx.fillStyle = "#ff6b6b";
+  ctx.fillText("❤ " + G.lives, 16, 36);
+  ctx.fillStyle = "#ffd75e";
+  ctx.fillText("💰 " + G.coins, 110, 36);
+  ctx.fillStyle = "#ffffff";
+  const waveStr = G.wave === 0 ? "準備中" : (G.wave > 10 ? "無盡 第" + G.wave + "波" : "第 " + G.wave + "／10 波");
+  ctx.fillText(waveStr, 240, 36);
+  ctx.textAlign = "right";
+  ctx.fillText("分數 " + G.score, W - 130, 36);
+  ctx.font = "12px sans-serif"; ctx.fillStyle = "#9aa0b8";
+  ctx.fillText("最高 " + G.best, W - 130, 52);
+  /* 速度、音效鈕 */
+  drawBtn(W - 116, 10, 48, 36, "×" + G.speed, G.speed === 2);
+  drawBtn(W - 58, 10, 48, 36, muted ? "🔇" : "🔊", false);
+}
+
+function drawBtn(x, y, w, h, label, active, disabled) {
+  ctx.fillStyle = disabled ? "#3a3a48" : active ? "#4a7a4a" : "#39395a";
+  ctx.fillRect(x, y, w, h);
+  ctx.strokeStyle = "#6a6a8a"; ctx.lineWidth = 2;
+  ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
+  ctx.fillStyle = disabled ? "#7a7a88" : "#ffffff";
+  ctx.font = "bold 15px sans-serif"; ctx.textAlign = "center";
+  ctx.fillText(label, x + w / 2, y + h / 2 + 5);
+}
+
+const TOWER_BTNS = [
+  { type: "lion", x: 12 },
+  { type: "cannon", x: 232 },
+  { type: "salt", x: 452 },
+].map(b => ({ ...b, y: BAR_Y + 8, w: 210, h: 68 }));
+const WAVE_BTN = { x: 700, y: BAR_Y + 8, w: 248, h: 68 };
+
+function drawBar() {
+  ctx.fillStyle = PAL.hud;
+  ctx.fillRect(0, BAR_Y, W, H - BAR_Y);
+  for (const b of TOWER_BTNS) {
+    const cfg = CONFIG.towers[b.type];
+    const afford = G.coins >= cfg.cost;
+    const sel = G.selType === b.type;
+    ctx.fillStyle = sel ? "#4a7a4a" : afford ? "#39395a" : "#2c2c3c";
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = sel ? "#9fdc9f" : "#6a6a8a"; ctx.lineWidth = sel ? 3 : 2;
+    ctx.strokeRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+    /* 小圖示 */
+    const icon = b.type === "lion" ? lionSprite : b.type === "salt" ? saltSprite : null;
+    if (icon) ctx.drawImage(icon, b.x + 12, b.y + 10, 48, 48);
+    else {
+      ctx.fillStyle = "#2e2e38";
+      ctx.fillRect(b.x + 16, b.y + 26, 36, 14);
+      ctx.fillStyle = "#4a4a55";
+      ctx.beginPath(); ctx.arc(b.x + 24, b.y + 44, 9, 0, Math.PI * 2); ctx.fill();
+    }
+    ctx.textAlign = "left";
+    ctx.fillStyle = afford ? "#ffffff" : "#8a8a98";
+    ctx.font = "bold 18px sans-serif";
+    ctx.fillText(cfg.name, b.x + 70, b.y + 26);
+    ctx.font = "13px sans-serif";
+    ctx.fillStyle = afford ? "#c8cde0" : "#7a7a88";
+    ctx.fillText(cfg.desc, b.x + 70, b.y + 46);
+    ctx.fillStyle = afford ? "#ffd75e" : "#8a8a70";
+    ctx.font = "bold 15px sans-serif";
+    ctx.fillText("💰" + cfg.cost, b.x + 70, b.y + 64);
+  }
+  /* 波次按鈕 */
+  const b = WAVE_BTN;
+  if (!G.waveActive && G.scene === "play") {
+    const secs = Math.ceil(G.prepTimer);
+    const bonus = Math.floor(G.prepTimer * CONFIG.earlyBonusPerSec);
+    ctx.fillStyle = "#7a4a2a";
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = "#ffb86c"; ctx.lineWidth = 3;
+    ctx.strokeRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+    ctx.fillStyle = "#ffffff"; ctx.textAlign = "center";
+    ctx.font = "bold 20px sans-serif";
+    ctx.fillText("下一波 " + secs + " 秒", b.x + b.w / 2, b.y + 30);
+    ctx.font = "14px sans-serif"; ctx.fillStyle = "#ffd75e";
+    ctx.fillText("點我提早開打 +" + bonus + " 金幣", b.x + b.w / 2, b.y + 54);
+  } else {
+    ctx.fillStyle = "#2c2c3c";
+    ctx.fillRect(b.x, b.y, b.w, b.h);
+    ctx.strokeStyle = "#4a4a5a"; ctx.lineWidth = 2;
+    ctx.strokeRect(b.x + 1, b.y + 1, b.w - 2, b.h - 2);
+    ctx.fillStyle = "#9aa0b8"; ctx.textAlign = "center";
+    ctx.font = "bold 17px sans-serif";
+    const left = G.spawnQueue.length + G.enemies.length;
+    ctx.fillText("史萊姆來襲中… 剩 " + left + " 隻", b.x + b.w / 2, b.y + 42);
+  }
+}
+
+/* 已建塔的浮動選單（升級／拆除） */
+function towerMenuRects() {
+  if (!G.selTower) return null;
+  const t = G.selTower;
+  const mw = 150, mh = 92;
+  let mx = t.x + 28, my = t.y - mh / 2;
+  if (mx + mw > W - 4) mx = t.x - 28 - mw;
+  my = Math.max(OY + 4, Math.min(BAR_Y - mh - 4, my));
+  return {
+    box: { x: mx, y: my, w: mw, h: mh },
+    up: { x: mx + 8, y: my + 8, w: mw - 16, h: 36 },
+    sell: { x: mx + 8, y: my + 50, w: mw - 16, h: 34 },
+  };
+}
+function drawMenus() {
+  const m = towerMenuRects();
+  if (!m) return;
+  const t = G.selTower;
+  const cfg = CONFIG.towers[t.type];
+  ctx.fillStyle = "rgba(26,28,44,0.94)";
+  ctx.fillRect(m.box.x, m.box.y, m.box.w, m.box.h);
+  ctx.strokeStyle = "#6a6a8a"; ctx.lineWidth = 2;
+  ctx.strokeRect(m.box.x, m.box.y, m.box.w, m.box.h);
+  if (t.lvl < 3) {
+    const cost = cfg.upCost[t.lvl - 1];
+    drawBtn(m.up.x, m.up.y, m.up.w, m.up.h, "升級 💰" + cost, false, G.coins < cost);
+  } else {
+    drawBtn(m.up.x, m.up.y, m.up.w, m.up.h, "已滿級 ★★", false, true);
+  }
+  const refund = Math.round(t.invested * CONFIG.sellRefund);
+  drawBtn(m.sell.x, m.sell.y, m.sell.w, m.sell.h, "拆除 +💰" + refund, false);
+}
+
+/* ---------- 標題與結算畫面 ---------- */
+const START_BTN = { x: W / 2 - 130, y: 350, w: 260, h: 64 };
+function drawTitle() {
+  ctx.fillStyle = "rgba(26,28,44,0.55)";
+  ctx.fillRect(0, 0, W, H);
+  /* 大赤崁樓 + 圍觀史萊姆 */
+  ctx.drawImage(chihkanSprite, W / 2 - 80, 96, 160, 160);
+  const bounce = Math.abs(Math.sin(G.time * 4)) * 14;
+  ctx.drawImage(slimeSprites.green, W / 2 - 190, 216 - bounce);
+  ctx.drawImage(slimeSprites.blue, W / 2 + 150, 224 - Math.abs(Math.sin(G.time * 4 + 1.3)) * 14);
+  ctx.drawImage(slimeSprites.red, W / 2 - 250, 230 - Math.abs(Math.sin(G.time * 4 + 2.1)) * 12);
+
+  ctx.textAlign = "center";
+  ctx.font = "bold 52px sans-serif";
+  ctx.lineWidth = 8; ctx.strokeStyle = "#1a1c2c";
+  ctx.strokeText("台南古蹟保衛戰", W / 2, 72);
+  ctx.fillStyle = "#ffd75e";
+  ctx.fillText("台南古蹟保衛戰", W / 2, 72);
+  ctx.font = "bold 20px sans-serif";
+  ctx.fillStyle = "#ffffff";
+  ctx.lineWidth = 5; ctx.strokeStyle = "#1a1c2c";
+  ctx.strokeText("史萊姆大軍入侵！快守住赤崁樓", W / 2, 300);
+  ctx.fillText("史萊姆大軍入侵！快守住赤崁樓", W / 2, 300);
+
+  drawBtn(START_BTN.x, START_BTN.y, START_BTN.w, START_BTN.h, "▶ 開始遊戲", true);
+  ctx.font = "15px sans-serif"; ctx.fillStyle = "#c8cde0";
+  ctx.fillText("點下方選塔 → 點空地蓋塔｜點已蓋的塔 → 升級｜守住 10 波就獲勝", W / 2, 448);
+  if (G.best > 0) {
+    ctx.fillStyle = "#ffd75e";
+    ctx.fillText("🏆 最高分 " + G.best, W / 2, 476);
+  }
+}
+
+const END_BTN1 = { x: W / 2 - 270, y: 360, w: 250, h: 60 };
+const END_BTN2 = { x: W / 2 + 20, y: 360, w: 250, h: 60 };
+function drawEnd(won) {
+  ctx.fillStyle = "rgba(26,28,44,0.82)";
+  ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = "center";
+  ctx.font = "bold 46px sans-serif";
+  ctx.lineWidth = 8; ctx.strokeStyle = "#1a1c2c";
+  const title = won ? "🎉 守住了赤崁樓！" : "😢 赤崁樓淪陷了…";
+  ctx.strokeText(title, W / 2, 150);
+  ctx.fillStyle = won ? "#8fdc8f" : "#ff8b8b";
+  ctx.fillText(title, W / 2, 150);
+  ctx.font = "bold 28px sans-serif"; ctx.fillStyle = "#ffffff";
+  ctx.fillText("分數 " + G.score, W / 2, 220);
+  ctx.font = "18px sans-serif"; ctx.fillStyle = "#ffd75e";
+  ctx.fillText(G.score >= G.best ? "🏆 新紀錄！" : "🏆 最高分 " + G.best, W / 2, 258);
+  if (won) {
+    drawBtn(END_BTN1.x, END_BTN1.y, END_BTN1.w, END_BTN1.h, "🔥 挑戰無盡模式", true);
+    drawBtn(END_BTN2.x, END_BTN2.y, END_BTN2.w, END_BTN2.h, "↻ 重新開始", false);
+  } else {
+    drawBtn(W / 2 - 125, 360, 250, 60, "↻ 再試一次", true);
+  }
+}
+
+/* ---------- 輸入 ---------- */
+function toLogical(ev) {
+  const rect = canvas.getBoundingClientRect();
+  const x = (ev.clientX - rect.left) / rect.width * W;
+  const y = (ev.clientY - rect.top) / rect.height * H;
+  return [x, y];
+}
+function inRect(x, y, r) { return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h; }
+
+canvas.addEventListener("pointermove", ev => {
+  const [x, y] = toLogical(ev);
+  if (y > OY && y < BAR_Y) {
+    G.hoverCell = [Math.floor(x / CELL), Math.floor((y - OY) / CELL)];
+  } else G.hoverCell = null;
+});
+
+canvas.addEventListener("pointerdown", ev => {
+  ev.preventDefault();
+  ensureAudio();
+  const [x, y] = toLogical(ev);
+
+  if (G.scene === "title") {
+    if (inRect(x, y, START_BTN)) { resetGame(); G.scene = "play"; SFX.wave(); }
+    return;
+  }
+  if (G.scene === "win") {
+    if (inRect(x, y, END_BTN1)) {
+      G.endless = true; G.scene = "play";
+      G.prepTimer = CONFIG.wavePrepTime; G.waveActive = false;
+      SFX.wave();
+    } else if (inRect(x, y, END_BTN2)) { resetGame(); G.scene = "play"; }
+    return;
+  }
+  if (G.scene === "lose") {
+    if (inRect(x, y, { x: W / 2 - 125, y: 360, w: 250, h: 60 })) { resetGame(); G.scene = "play"; }
+    return;
+  }
+
+  /* --- play --- */
+  /* HUD 按鈕 */
+  if (inRect(x, y, { x: W - 116, y: 10, w: 48, h: 36 })) {
+    G.speed = G.speed === 1 ? 2 : 1; return;
+  }
+  if (inRect(x, y, { x: W - 58, y: 10, w: 48, h: 36 })) {
+    muted = !muted; return;
+  }
+  /* 塔選單（升級／拆除） */
+  const m = towerMenuRects();
+  if (m) {
+    if (inRect(x, y, m.up)) { upgradeTower(G.selTower); return; }
+    if (inRect(x, y, m.sell)) { sellTower(G.selTower); return; }
+    if (!inRect(x, y, m.box)) G.selTower = null;   // 點外面關閉，繼續往下判斷
+    else return;
+  }
+  /* 工具列 */
+  if (y >= BAR_Y) {
+    for (const b of TOWER_BTNS) {
+      if (inRect(x, y, b)) {
+        G.selType = G.selType === b.type ? null : b.type;
+        G.selTower = null;
+        return;
+      }
+    }
+    if (inRect(x, y, WAVE_BTN) && !G.waveActive) {
+      const bonus = Math.floor(G.prepTimer * CONFIG.earlyBonusPerSec);
+      G.coins += bonus;
+      if (bonus > 0) addText(WAVE_BTN.x + WAVE_BTN.w / 2, WAVE_BTN.y - 6, "+" + bonus, "#ffd75e", 16, 1);
+      G.prepTimer = 0;
+      return;
+    }
+    return;
+  }
+  /* 棋盤區 */
+  if (y > OY && y < BAR_Y) {
+    const c = Math.floor(x / CELL), r = Math.floor((y - OY) / CELL);
+    G.hoverCell = [c, r];
+    const t = towerAt(c, r);
+    if (t) { G.selTower = t; G.selType = null; return; }
+    if (G.selType) { placeTower(G.selType, c, r); return; }
+    G.selTower = null;
+  }
+});
+
+canvas.addEventListener("contextmenu", ev => ev.preventDefault());
+
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
